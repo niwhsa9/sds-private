@@ -19,7 +19,7 @@ struct Plant
   Plant(Plant&&) = default;
   ~Plant() { if (destroyed) destroyed->store(true); }
   Tensor<float, 3> operator()(
-      TensorView<float, 1> x, TensorView<float, 3> u, float)
+      TensorView<float, 1> x, TensorView<float, 3> u, float, double = 0.0)
   {
     Tensor<float, 3> result(Memory::Host, u.shape(0), u.shape(1) + 1, x.shape(0));
     for (int b = 0; b < u.shape(0); ++b)

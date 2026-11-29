@@ -134,8 +134,11 @@ int main()
 
   auto dubin_plant = [&](const TensorView<float, 1>& x0,
                          TensorView<float, 3> u_seq,
-                         float dt) -> Tensor<float, 3>
-  { return sds::rollout_gpu(dubins_car, integrator, x0, u_seq, dt); };
+                         float dt, double start_time = 0.0) -> Tensor<float, 3>
+  {
+    return sds::rollout_gpu(dubins_car, integrator, x0, u_seq, dt,
+                            std::nullopt, static_cast<float>(start_time));
+  };
 
   int n_u = dubins_car.get_n_u();
   auto tape =
