@@ -148,30 +148,26 @@ template class AerialVehicle<aeromis_core::CPU, double>;
 __host__ AerialVehicleManager::AerialVehicleManager(
     const std::filesystem::path& description_path,
     std::optional<std::string> flow_field_path)
+    : description_path_(std::filesystem::absolute(description_path)),
+      flow_field_path_(flow_field_path
+          ? std::optional<std::string>(
+                std::filesystem::absolute(*flow_field_path).string())
+          : std::nullopt)
 {
-  aeromis_core::AerialVehicleDescription<aeromis_core::GPU, float> description(
-      description_path);
   aeromis_core::AerialVehicleDescription<aeromis_core::CPU, double>
-      description_cpu(description_path);
-
-  aerial_vehicle_gpu_ =
-      std::make_unique<aeromis_core::AerialVehicle<aeromis_core::GPU, float>>(
-          std::move(description), flow_field_path);
-  aerial_vehicle_gpu_->copy_members_to_gpu(
-      aerial_vehicle_gpu_->get_gpu_instance());
-  cudaMallocManaged(
-      &gpu_memory_buffer,
-      aerial_vehicle_gpu_->required_bytes_per_thread() * 1024);
-
+      description_cpu(description_path_);
   aerial_vehicle_cpu_ =
       std::make_unique<aeromis_core::AerialVehicle<aeromis_core::CPU, double>>(
-          std::move(description_cpu), flow_field_path);
+          std::move(description_cpu), flow_field_path_);
   cpu_memory_buffer.resize(
       aerial_vehicle_cpu_->required_bytes_per_thread() * 1024);
 }
 
 AerialVehicleManager::AerialVehicleManager(AerialVehicleManager&& other)
 {
+  // Like the previous move implementation, requires no concurrent use of other.
+  description_path_ = std::move(other.description_path_);
+  flow_field_path_ = std::move(other.flow_field_path_);
   aerial_vehicle_gpu_ = std::move(other.aerial_vehicle_gpu_);
   aerial_vehicle_cpu_ = std::move(other.aerial_vehicle_cpu_);
   gpu_memory_buffer = other.gpu_memory_buffer;
@@ -181,12 +177,29 @@ AerialVehicleManager::AerialVehicleManager(AerialVehicleManager&& other)
 
 __device__ __host__ AerialVehicleManager::~AerialVehicleManager()
 {
-  cudaFree(gpu_memory_buffer);
+  if (gpu_memory_buffer) cudaFree(gpu_memory_buffer);
 }
 
 __host__ AerialVehicle<aeromis_core::GPU, float>
 AerialVehicleManager::get_aerial_vehicle_gpu()
 {
+  std::lock_guard<std::mutex> lock(gpu_mutex_);
+  if (!aerial_vehicle_gpu_)
+  {
+    aeromis_core::AerialVehicleDescription<aeromis_core::GPU, float> description(
+        description_path_);
+    auto vehicle =
+        std::make_unique<aeromis_core::AerialVehicle<aeromis_core::GPU, float>>(
+            std::move(description), flow_field_path_);
+    vehicle->copy_members_to_gpu(vehicle->get_gpu_instance());
+    uint8_t* buffer = nullptr;
+    CUDA_CHECK(cudaMallocManaged(
+        &buffer, vehicle->required_bytes_per_thread() * 1024));
+    // Publish only after all initialization succeeds. On failure, the local
+    // vehicle releases its resources and a later getter call may retry.
+    aerial_vehicle_gpu_ = std::move(vehicle);
+    gpu_memory_buffer = buffer;
+  }
   return AerialVehicle<aeromis_core::GPU, float>(
       aerial_vehicle_gpu_->get_gpu_instance(), aerial_vehicle_gpu_.get(),
       gpu_memory_buffer);
@@ -258,9 +271,9 @@ void rollout_to_csv(
     AerialVehicleManager& manager, const TensorView<float, 2>& x_seq,
     const TensorView<float, 2>& u_seq, float dt)
 {
-  for (auto name : manager.get_aerial_vehicle_gpu().get_x_names())
+  for (auto name : manager.get_aerial_vehicle_cpu().get_x_names())
     std::cout << name << ",";
-  for (auto name : manager.get_aerial_vehicle_gpu().get_u_names())
+  for (auto name : manager.get_aerial_vehicle_cpu().get_u_names())
     std::cout << name << ",";
   std::cout << std::endl;
 

@@ -3,6 +3,7 @@
 #include <aeromis_core/dynamical_systems/aerial_vehicle.hpp>
 #include <filesystem>
 #include <optional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -79,15 +80,26 @@ class AerialVehicleManager
 
   AerialVehicleManager(AerialVehicleManager&& other);
 
+  // Lazily creates the GPU model/flow texture and scratch buffer on first use.
   __host__ AerialVehicle<aeromis_core::GPU, float> get_aerial_vehicle_gpu();
   __host__ AerialVehicle<aeromis_core::CPU, double> get_aerial_vehicle_cpu();
 
+  // Does not load another field or initialize the lazy GPU model.
+  __host__ const aeromis_core::TimeVaryingFlowField<aeromis_core::CPU, double>*
+  get_flow_field_cpu() const
+  {
+    return aerial_vehicle_cpu_->get_flow_field();
+  }
+
  private:
+  std::filesystem::path description_path_;
+  std::optional<std::string> flow_field_path_;
+  std::mutex gpu_mutex_;
   std::unique_ptr<aeromis_core::AerialVehicle<aeromis_core::CPU, double>>
       aerial_vehicle_cpu_;
   std::unique_ptr<aeromis_core::AerialVehicle<aeromis_core::GPU, float>>
       aerial_vehicle_gpu_;
-  uint8_t* gpu_memory_buffer;
+  uint8_t* gpu_memory_buffer = nullptr;
   std::vector<uint8_t> cpu_memory_buffer;
 };
 

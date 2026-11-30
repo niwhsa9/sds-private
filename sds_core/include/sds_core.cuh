@@ -50,19 +50,20 @@ concept Integrator =
       { integrator(sys, dt, t, x, u, x_next) };
     };
 
-// A thing that does Rollouts given an x0 and inputs. Effectively a "Plant"
+// A plant rolls out controls from x0 at the supplied physical start time.
 template <typename P, typename Scalar>
 concept RolloutProvider = requires(
-    P plant, TensorView<Scalar, 1> x0, TensorView<Scalar, 3> u_seq, Scalar dt) {
-  { plant(x0, u_seq, dt) } -> std::convertible_to<TensorView<Scalar, 3>>;
+    P plant, TensorView<Scalar, 1> x0, TensorView<Scalar, 3> u_seq, Scalar dt,
+    double start_time) {
+  { plant(x0, u_seq, dt, start_time) } -> std::convertible_to<TensorView<Scalar, 3>>;
 };
 
-// One constant timestep per candidate, rather than per integration step.
+// One constant timestep and dynamics start time per candidate.
 template <typename P, typename Scalar>
 concept VariableTimeRolloutProvider =
     requires(P plant, TensorView<Scalar, 1> x0, TensorView<Scalar, 3> u_seq,
-             TensorView<Scalar, 1> dts) {
-      { plant(x0, u_seq, dts) } -> std::convertible_to<TensorView<Scalar, 3>>;
+             TensorView<Scalar, 1> dts, TensorView<Scalar, 1> start_times) {
+      { plant(x0, u_seq, dts, start_times) } -> std::convertible_to<TensorView<Scalar, 3>>;
     };
 
 // template <typename P>
@@ -152,12 +153,13 @@ __host__ __device__ void rollout(
 template <DynamicalSystem Sys, typename Integrator>
 __global__ void rollout_kernel(
     Sys sys, Integrator integrator, const TensorView<float, 1> x0,
-    TensorView<float, 3> u_seq, float dt, TensorView<float, 3> x_seq)
+    TensorView<float, 3> u_seq, float dt, TensorView<float, 3> x_seq,
+    float start_time = 0.0f)
 {
   int batch_idx = blockIdx.x * blockDim.x + threadIdx.x;
   int batch_size = u_seq.shape(0);
   if (batch_idx >= batch_size) return;
-  rollout(batch_idx, sys, integrator, x0, u_seq, dt, x_seq);
+  rollout(batch_idx, sys, integrator, x0, u_seq, dt, x_seq, start_time);
 }
 
 template <DynamicalSystem Sys, typename Integrator>
@@ -165,7 +167,8 @@ void rollout_gpu(
     TensorView<typename Sys::ScalarType, 3> x_seq, const Sys& sys,
     const Integrator& integrator, const TensorView<float, 1>& x0,
     TensorView<float, 3>& u_seq, float dt,
-    std::optional<std::tuple<int, int>> grid_block = std::nullopt)
+    std::optional<std::tuple<int, int>> grid_block = std::nullopt,
+    float start_time = 0.0f)
 {
   int batch_size = u_seq.shape(0);
   int T = u_seq.shape(1);
@@ -177,7 +180,8 @@ void rollout_gpu(
     grid = std::get<0>(grid_block.value());
     block = std::get<1>(grid_block.value());
   }
-  rollout_kernel<<<grid, block>>>(sys, integrator, x0, u_seq, dt, x_seq);
+  rollout_kernel<<<grid, block>>>(sys, integrator, x0, u_seq, dt, x_seq,
+                                 start_time);
   CUDA_CHECK(cudaDeviceSynchronize());
 }
 
@@ -188,13 +192,15 @@ template <DynamicalSystem Sys, typename Integrator>
 Tensor<typename Sys::ScalarType, 3> rollout_gpu(
     const Sys& sys, const Integrator& integrator,
     const TensorView<float, 1>& x0, TensorView<float, 3>& u_seq, float dt,
-    std::optional<std::tuple<int, int>> grid_block = std::nullopt)
+    std::optional<std::tuple<int, int>> grid_block = std::nullopt,
+    float start_time = 0.0f)
 {
   int batch_size = u_seq.shape(0);
   int T = u_seq.shape(1);
   int n_x = sys.get_n_x();
   Tensor<float, 3> x_seq(batch_size, T + 1, n_x);
-  rollout_gpu(x_seq.view(), sys, integrator, x0, u_seq, dt, grid_block);
+  rollout_gpu(x_seq.view(), sys, integrator, x0, u_seq, dt, grid_block,
+              start_time);
   return x_seq;
 }
 
@@ -222,9 +228,10 @@ class PlantCPU
 
   Tensor<typename Sys::ScalarType, 3> operator()(
       const TensorView<typename Sys::ScalarType, 1>& x0,
-      TensorView<typename Sys::ScalarType, 3> u_seq, float dt)
+      TensorView<typename Sys::ScalarType, 3> u_seq, float dt,
+      double start_time = 0.0)
   {
-    return rollout_cpu(sys, integrator, x0, u_seq, dt);
+    return rollout_cpu(sys, integrator, x0, u_seq, dt, start_time);
   }
 
  private:
@@ -245,16 +252,29 @@ inline void validate_rollout_dts(const TensorView<float, 1>& dts,
           "rollout timesteps must be finite and positive");
 }
 
+// Start times may be any finite physical times. CPU validation requires
+// host-readable lists; GPU callers additionally require managed storage.
+inline void validate_rollout_start_times(const TensorView<float, 1>& start_times,
+                                         int batch_size)
+{
+  if (start_times.shape(0) != batch_size || start_times.memory == Memory::Device)
+    throw std::invalid_argument("start_times must be host-readable, one per rollout");
+  for (int b = 0; b < batch_size; ++b)
+    if (!std::isfinite(start_times(b)))
+      throw std::invalid_argument("rollout start times must be finite");
+}
+
 template <DynamicalSystem Sys, typename Integrator>
 __global__ void rollout_variable_time_kernel(Sys sys, Integrator integrator,
                                              TensorView<float, 1> x0,
                                              TensorView<float, 3> u_seq,
                                              TensorView<float, 1> dts,
-                                             TensorView<float, 3> x_seq)
+                                             TensorView<float, 3> x_seq,
+                                             TensorView<float, 1> start_times)
 {
   int b = blockIdx.x * blockDim.x + threadIdx.x;
   if (b < u_seq.shape(0))
-    rollout(b, sys, integrator, x0, u_seq, dts(b), x_seq);
+    rollout(b, sys, integrator, x0, u_seq, dts(b), x_seq, start_times(b));
 }
 
 template <DynamicalSystem Sys, typename Integrator>
@@ -262,11 +282,13 @@ Tensor<typename Sys::ScalarType, 3> rollout_gpu(
     const Sys& sys, const Integrator& integrator,
     const TensorView<float, 1>& x0, TensorView<float, 3>& u_seq,
     const TensorView<float, 1>& dts,
+    const TensorView<float, 1>& start_times,
     std::optional<std::tuple<int, int>> grid_block = std::nullopt)
 {
   validate_rollout_dts(dts, u_seq.shape(0));
-  if (dts.memory != Memory::Managed)
-    throw std::invalid_argument("GPU timestep lists must use managed memory");
+  validate_rollout_start_times(start_times, u_seq.shape(0));
+  if (dts.memory != Memory::Managed || start_times.memory != Memory::Managed)
+    throw std::invalid_argument("GPU timestep/start-time lists must use managed memory");
   Tensor<float, 3> x_seq(u_seq.shape(0), u_seq.shape(1) + 1, sys.get_n_x());
   int grid = (u_seq.shape(0) + 255) / 256;
   int block = 256;
@@ -276,7 +298,7 @@ Tensor<typename Sys::ScalarType, 3> rollout_gpu(
     block = std::get<1>(*grid_block);
   }
   rollout_variable_time_kernel<<<grid, block>>>(sys, integrator, x0, u_seq,
-                                                dts, x_seq.view());
+                                                dts, x_seq.view(), start_times);
   CUDA_CHECK(cudaDeviceSynchronize());
   return x_seq;
 }
@@ -285,9 +307,41 @@ template <DynamicalSystem Sys, typename Integrator>
 Tensor<typename Sys::ScalarType, 3> rollout_cpu(
     Sys& sys, Integrator& integrator, const TensorView<double, 1>& x0,
     TensorView<double, 3>& u_seq, const TensorView<float, 1>& dts,
-    double start_time = 0.0)
+    const TensorView<float, 1>& start_times)
 {
   validate_rollout_dts(dts, u_seq.shape(0));
+  validate_rollout_start_times(start_times, u_seq.shape(0));
+  Tensor<double, 3> x_seq(u_seq.shape(0), u_seq.shape(1) + 1, sys.get_n_x());
+  for (int b = 0; b < u_seq.shape(0); ++b)
+    rollout(b, sys, integrator, x0, u_seq, static_cast<double>(dts(b)),
+            x_seq.view(), static_cast<double>(start_times(b)));
+  return x_seq;
+}
+
+// Preserve the shared-epoch SDS API for callers that do not sample phases.
+template <DynamicalSystem Sys, typename Integrator>
+Tensor<typename Sys::ScalarType, 3> rollout_gpu(
+    const Sys& sys, const Integrator& integrator,
+    const TensorView<float, 1>& x0, TensorView<float, 3>& u_seq,
+    const TensorView<float, 1>& dts,
+    std::optional<std::tuple<int, int>> grid_block = std::nullopt,
+    float start_time = 0.0f)
+{
+  Tensor<float, 1> start_times(u_seq.shape(0));
+  start_times.fill(start_time);
+  return rollout_gpu(sys, integrator, x0, u_seq, dts, start_times.view(), grid_block);
+}
+
+template <DynamicalSystem Sys, typename Integrator>
+Tensor<typename Sys::ScalarType, 3> rollout_cpu(
+    Sys& sys, Integrator& integrator, const TensorView<double, 1>& x0,
+    TensorView<double, 3>& u_seq, const TensorView<float, 1>& dts,
+    double start_time = 0.0)
+{
+  // Retain double precision for callers supplying a shared CPU epoch.
+  validate_rollout_dts(dts, u_seq.shape(0));
+  if (!std::isfinite(start_time))
+    throw std::invalid_argument("rollout start time must be finite");
   Tensor<double, 3> x_seq(u_seq.shape(0), u_seq.shape(1) + 1, sys.get_n_x());
   for (int b = 0; b < u_seq.shape(0); ++b)
     rollout(b, sys, integrator, x0, u_seq, static_cast<double>(dts(b)),

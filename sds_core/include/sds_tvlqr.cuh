@@ -204,7 +204,7 @@ std::pair<Tensor<float, 2>, Tensor<float, 2>> simulate_plant_with_policy(
 
     // Plant takes x_current as [nX] view, u_seq as [1, 1, nU]
     auto x_next_batch =
-        plant(x_traj.slice_1d<1>(i), u_seq.view(), static_cast<float>(dt));
+        plant(x_traj.slice_1d<1>(i), u_seq.view(), static_cast<float>(dt), t_i);
 
     // x_next_batch is [1, 2, nX] (batch=1, T+1=2 states), take x_next = [1, nX]
     x_traj.template slice_1d<1>(i + 1).deep_copy_from(
@@ -232,7 +232,7 @@ std::pair<Tensor<float, 3>, Tensor<float, 3>> compute_tvlqr_gains(
 template <DynamicalSystem Dyn>
 std::pair<Tensor<float, 3>, Tensor<float, 3>> get_linearized_trajectory(
     Dyn& system, const TensorView<float, 2>& x_traj,
-    const TensorView<float, 2>& u_traj, float dt)
+    const TensorView<float, 2>& u_traj, float dt, double start_time = 0.0)
 {
   const int N = u_traj.shape(0);
   const int nX = system.get_n_x();
@@ -248,7 +248,7 @@ std::pair<Tensor<float, 3>, Tensor<float, 3>> get_linearized_trajectory(
   Tensor<float, 3> A(N, nX, nX);
   Tensor<float, 3> B(N, nX, nU);
 
-  float t = 0.0f;
+  double t = start_time;
   for (int i = 0; i < N; ++i)
   {
     TensorView<float, 1> x_i = x_traj.slice_1d<1>(i);
@@ -270,7 +270,8 @@ std::pair<Tensor<float, 3>, Tensor<float, 3>> get_linearized_trajectory(
 // over any final padding (less than one new_dt) for non-integer ratios.
 std::pair<Tensor<float, 2>, Tensor<float, 2>> linear_interpolate_rollout(
     RolloutProvider<float> auto& plant, const TensorView<float, 2>& u_orig,
-    const TensorView<float, 1>& x0, double old_dt, double new_dt)
+    const TensorView<float, 1>& x0, double old_dt, double new_dt,
+    double start_time = 0.0)
 {
   if (!std::isfinite(old_dt) || !std::isfinite(new_dt) || old_dt <= 0.0 ||
       new_dt <= 0.0 || u_orig.shape(0) < 1)
@@ -282,7 +283,7 @@ std::pair<Tensor<float, 2>, Tensor<float, 2>> linear_interpolate_rollout(
       steps_needed >= std::numeric_limits<int>::max())
     throw std::invalid_argument("Interpolated trajectory is too long");
   const int steps = std::max(1, static_cast<int>(steps_needed));
-  auto x_orig = plant(x0, u_orig.unsqueeze(), static_cast<float>(old_dt))
+  auto x_orig = plant(x0, u_orig.unsqueeze(), static_cast<float>(old_dt), start_time)
                     .squeeze();
   if (x_orig.shape(0) != N + 1 || x_orig.shape(1) != x0.shape(0))
     throw std::runtime_error("Expected N+1 states from coarse rollout");
@@ -313,7 +314,8 @@ std::pair<Tensor<float, 2>, Tensor<float, 2>> linear_interpolate_rollout(
 // Reroll a trajectory at a finer dt using ZoH
 std::pair<Tensor<float, 2>, Tensor<float, 2>> zoh_reroll(
     RolloutProvider<float> auto& plant, const TensorView<float, 2>& u_traj_orig,
-    const TensorView<float, 1>& x0, double old_dt, double new_dt)
+    const TensorView<float, 1>& x0, double old_dt, double new_dt,
+    double start_time = 0.0)
 {
   if (new_dt >= old_dt)
     throw std::runtime_error(
@@ -336,7 +338,7 @@ std::pair<Tensor<float, 2>, Tensor<float, 2>> zoh_reroll(
 
   // Reroll the plant with the new control sequence
   auto x_traj_reroll =
-      plant(x0, u_traj.view().unsqueeze(), static_cast<float>(new_dt))
+      plant(x0, u_traj.view().unsqueeze(), static_cast<float>(new_dt), start_time)
           .squeeze();
 
   return {std::move(x_traj_reroll), std::move(u_traj)};
@@ -347,7 +349,8 @@ std::pair<Tensor<float, 2>, Tensor<float, 2>> zoh_reroll(
 // The final interval pads the duration by less than one fine timestep.
 std::pair<Tensor<float, 2>, Tensor<float, 2>> zoh_reroll_variable_time(
     RolloutProvider<float> auto& plant, const TensorView<float, 2>& u_orig,
-    const TensorView<float, 1>& x0, double old_dt, double new_dt)
+    const TensorView<float, 1>& x0, double old_dt, double new_dt,
+    double start_time = 0.0)
 {
   if (!std::isfinite(old_dt) || !std::isfinite(new_dt) || old_dt <= 0.0 ||
       new_dt <= 0.0 || u_orig.shape(0) < 1)
@@ -361,7 +364,7 @@ std::pair<Tensor<float, 2>, Tensor<float, 2>> zoh_reroll_variable_time(
         static_cast<int>(std::floor(k * new_dt / old_dt)), u_orig.shape(0) - 1);
     u_fine.slice_1d<1>(k).deep_copy_from(u_orig.slice_1d<1>(source));
   }
-  auto x_fine = plant(x0, u_fine.view().unsqueeze(), static_cast<float>(new_dt))
+  auto x_fine = plant(x0, u_fine.view().unsqueeze(), static_cast<float>(new_dt), start_time)
                     .squeeze();
   return {std::move(x_fine), std::move(u_fine)};
 }
@@ -370,7 +373,8 @@ std::pair<Tensor<float, 2>, Tensor<float, 2>> zoh_reroll_variable_time(
 // Hold the final control after its last knot, including any padded interval.
 std::pair<Tensor<float, 2>, Tensor<float, 2>> foh_reroll_variable_time(
     RolloutProvider<float> auto& plant, const TensorView<float, 2>& u_orig,
-    const TensorView<float, 1>& x0, double old_dt, double new_dt)
+    const TensorView<float, 1>& x0, double old_dt, double new_dt,
+    double start_time = 0.0)
 {
   if (!std::isfinite(old_dt) || !std::isfinite(new_dt) || old_dt <= 0.0 ||
       new_dt <= 0.0 || u_orig.shape(0) < 1)
@@ -388,7 +392,7 @@ std::pair<Tensor<float, 2>, Tensor<float, 2>> foh_reroll_variable_time(
     for (int j = 0; j < u_orig.shape(1); ++j)
       u_fine(k, j) = (1.0f - w) * u_orig(left, j) + w * u_orig(right, j);
   }
-  auto x_fine = plant(x0, u_fine.view().unsqueeze(), static_cast<float>(new_dt))
+  auto x_fine = plant(x0, u_fine.view().unsqueeze(), static_cast<float>(new_dt), start_time)
                     .squeeze();
   return {std::move(x_fine), std::move(u_fine)};
 }

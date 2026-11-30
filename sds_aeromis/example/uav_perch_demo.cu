@@ -55,10 +55,12 @@ int main()
   float dt = 0.05f;
 
   auto av_plant = [&](const TensorView<float, 1> &x0,
-                      TensorView<float, 3> u_seq, float dt) -> Tensor<float, 3>
+                      TensorView<float, 3> u_seq, float dt,
+                      double start_time = 0.0) -> Tensor<float, 3>
   {
     auto sys = manager.get_aerial_vehicle_gpu();
-    return sds::rollout_gpu(sys, integrator, x0, u_seq, dt);
+    return sds::rollout_gpu(sys, integrator, x0, u_seq, dt,
+                            std::nullopt, static_cast<float>(start_time));
   };
 
   int n_u = manager.get_aerial_vehicle_gpu().get_n_u();

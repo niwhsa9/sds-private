@@ -14,6 +14,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "sds_core.cuh"
@@ -182,12 +183,12 @@ void cem(
     TensorView<float, 3> u_samples, TensorView<float, 1> costs, P& plant,
     const TensorView<float, 1>& x0, const Cost& cost, int T, int n_u, float dt,
     int n_samples = 512, int n_elites = 64, int n_iters = 100,
-    PreemptFn preempt_callback = nullptr)
+    PreemptFn preempt_callback = nullptr, double start_time = 0.0)
 {
   for (int iter = 0; iter < n_iters; ++iter)
   {
     random_batch_tensor_inplace(u_samples, u_mean, u_std_dev);
-    auto x_samples = plant(x0, u_samples, dt);  // [N, T+1, n_x]
+    auto x_samples = plant(x0, u_samples, dt, start_time);  // [N, T+1, n_x]
 
     cost_kernel<<<(n_samples + 255) / 256, 256>>>(
         cost, x_samples, u_samples, costs, iter);
@@ -214,7 +215,7 @@ Tensor<float, 2> cem(
     float dt, int n_samples = 512, int n_elites = 64, int n_iters = 100,
     float sigma_init = 0.5f,
     std::optional<TensorView<float, 2>> warm_start = std::nullopt,
-    PreemptFn preempt_callback = nullptr)
+    PreemptFn preempt_callback = nullptr, double start_time = 0.0)
 {
   Tensor<float, 2> u_mean(T, n_u);
   u_mean.fill(0.0f);
@@ -234,7 +235,7 @@ Tensor<float, 2> cem(
   Tensor<float, 1> costs(n_samples);
 
   cem(u_mean.view(), u_std_dev.view(), u_samples, costs, plant, x0, cost, T,
-      n_u, dt, n_samples, n_elites, n_iters, preempt_callback);
+      n_u, dt, n_samples, n_elites, n_iters, preempt_callback, start_time);
   return u_mean;
 }
 
@@ -348,6 +349,32 @@ struct VariableTimeCEMResult
   float dt;
 };
 
+// Use a separate RNG from control/timestep sampling. Equal bounds give a
+// constant phase; nullopt preserves the actual solve epoch exactly as a float.
+inline void sample_cem_start_times(
+    TensorView<float, 1> start_times, double start_time,
+    const std::optional<std::pair<float, float>>& range, std::mt19937& rng)
+{
+  if (start_times.memory == Memory::Device)
+    throw std::invalid_argument("CEM start-time samples must be host-readable");
+  if (range)
+  {
+    const auto [lo, hi] = *range;
+    if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi)
+      throw std::invalid_argument("Invalid CEM start-time sampling range");
+    std::uniform_real_distribution<float> uniform(lo, hi);
+    for (int b = 0; b < start_times.shape(0); ++b)
+      start_times(b) = uniform(rng);
+  }
+  else
+  {
+    const float fixed = static_cast<float>(start_time);
+    if (!std::isfinite(fixed))
+      throw std::invalid_argument("CEM start time must be finite");
+    for (int b = 0; b < start_times.shape(0); ++b) start_times(b) = fixed;
+  }
+}
+
 // Costs may optionally accept CEMCostContext after candidate_dt.
 // Legacy fixed-time and variable-time cost signatures remain supported.
 template <VariableTimeRolloutProvider<float> P, typename Cost,
@@ -357,7 +384,8 @@ VariableTimeCEMResult cem_variable_time(
     int n_u, float dt_mean, float dt_std = 0.01f, int n_samples = 512,
     int n_elites = 64, int n_iters = 100, float sigma_init = 0.5f,
     std::optional<TensorView<float, 2>> warm_start = std::nullopt,
-    PreemptFn preempt_callback = nullptr)
+    PreemptFn preempt_callback = nullptr, double start_time = 0.0,
+    std::optional<std::pair<float, float>> start_time_range = std::nullopt)
 {
   if (T < 2 || n_u < 1 || n_samples < 1 || n_elites < 1 ||
       n_elites > n_samples || n_iters < 0 || !std::isfinite(dt_mean) ||
@@ -376,13 +404,18 @@ VariableTimeCEMResult cem_variable_time(
     mean.deep_copy_from(*warm_start);
   }
   Tensor<float, 3> samples(n_samples, T, n_u);
-  Tensor<float, 1> dts(n_samples), costs(n_samples);
+  Tensor<float, 1> dts(n_samples), costs(n_samples), start_times(n_samples);
   float knot_dt = dt_mean;
   // Seed once per solve, rather than replaying the same noise each iteration.
   std::mt19937 rng(42);
+  std::mt19937 start_time_rng(43);
   std::normal_distribution<float> normal(0.0f, 1.0f);
   for (int iter = 0; iter < n_iters; ++iter)
   {
+    // Redraw an independent dynamics phase for every candidate/iteration.
+    // This uniform distribution is not fitted to the selected elites.
+    sample_cem_start_times(start_times.view(), start_time, start_time_range,
+                           start_time_rng);
     for (int b = 0; b < n_samples; ++b)
     {
       dts(b) = std::max(dt_mean + dt_std * normal(rng), 1e-4f);
@@ -396,7 +429,7 @@ VariableTimeCEMResult cem_variable_time(
                   normal(rng);
         }
     }
-    auto x_samples = plant(x0, samples.view(), dts.view());
+    auto x_samples = plant(x0, samples.view(), dts.view(), start_times.view());
     variable_time_cost_kernel<<<(n_samples + 255) / 256, 256>>>(
         cost, x_samples.view(), samples.view(), dts.view(), costs.view(), iter);
     CUDA_CHECK(cudaDeviceSynchronize());
