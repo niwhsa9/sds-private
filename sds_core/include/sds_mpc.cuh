@@ -2,6 +2,7 @@
 #include <Eigen/Dense>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -41,7 +42,8 @@ class ReplanManager
             if (stopping) return;
             last_replan_time =
                 std::chrono::steady_clock::now() - plan_start_time;
-            new_policy = std::move(policy);
+            if (current_request->generation == generation)
+              new_policy = std::move(policy);
             state = READY;
             replan_cv
                 .notify_all();  // notify any threads that were blocked waiting
@@ -69,17 +71,28 @@ class ReplanManager
       size_t horizon, size_t project_steps, double cur_time,
       const TensorView<float, 1>& x0, const LinearPolicy& current_policy)
   {
-    replan_mutex.lock();
+    std::lock_guard<std::mutex> lock(replan_mutex);
     if (state != READY)
       throw std::runtime_error("Called request_replan when not READY");
-    replan_mutex.unlock();
 
     Tensor<float, 1> x0_copy(x0.shape(0));
     x0_copy.deep_copy_from(x0);  // meh
+    new_policy.reset();
     current_request = std::make_unique<ReplanRequest>(
-        horizon, project_steps, cur_time, std::move(x0_copy), current_policy);
+        horizon, project_steps, cur_time, std::move(x0_copy), current_policy,
+        generation);
     state = REQUESTED;
     replan_cv.notify_all();
+  }
+
+  // Call from the control thread after replacing its current policy.
+  // Drop waiting results and invalidate queued/in-flight work without waiting.
+  // Keep REQUESTED until the worker finishes so its request stays alive.
+  void invalidate_pending()
+  {
+    std::lock_guard<std::mutex> lock(replan_mutex);
+    ++generation;
+    new_policy.reset();
   }
 
   std::unique_ptr<LinearPolicy> replan()
@@ -159,12 +172,14 @@ class ReplanManager
     double request_time;
     Tensor<float, 1> x0;
     LinearPolicy current_policy;
+    std::uint64_t generation;
   };
 
   std::unique_ptr<LinearPolicy> new_policy;
   std::mutex replan_mutex;
   std::condition_variable replan_cv;
   State state = READY;
+  std::uint64_t generation = 0;
 
   // internal state for the replan request
   std::unique_ptr<ReplanRequest> current_request;
